@@ -9,6 +9,7 @@ import type {JournalStore} from './state.js';
 import {allocationWorklist, assetHistory, exceptionDesk, stationActivity} from './reporting.js';
 import {inventoryCapacity, previewSchedule} from './schedule.js';
 import {custodyDesk, receiptLookup} from './custody.js';
+import {fitReferralDesk, labelReviewDetail, labelReviewSummaries} from './labelReview.js';
 
 interface StaffEntry {
   readonly hash: Buffer;
@@ -136,7 +137,28 @@ function singleParameter(url: URL, field: string): string | undefined {
 function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unknown {
   const view = store.read();
   if (url.pathname === '/desk') {
-    return {station: actor.station, asOf: now, sequence: view.sequence, items: workQueue(view, actor, now)};
+    const canSeeReferrals = actor.role === 'assessor' || actor.role === 'supervisor';
+    return {
+      station: actor.station, asOf: now, sequence: view.sequence,
+      items: workQueue(view, actor, now),
+      labelReviews: labelReviewSummaries(view, actor)
+        .filter(review => review.status === 'open'),
+      fitReferrals: canSeeReferrals
+        ? fitReferralDesk(view, actor).items.filter(item => item.referral?.status === 'open')
+        : [],
+    };
+  }
+  if (url.pathname === '/fit-referrals') {
+    return fitReferralDesk(view, actor);
+  }
+  const reviewPrefix = /^\/(label-reviews?|label-swaps?|tag-reviews?|tag-mismatches?|label-mismatches?|mislabel-reviews?|label-checks?)(?:\/([^/]+))?$/.exec(url.pathname);
+  if (reviewPrefix) {
+    const reviewId = reviewPrefix[2];
+    if (reviewId === undefined) {
+      return {station: actor.station, sequence: view.sequence, items: labelReviewSummaries(view, actor)};
+    }
+    const id = key({id: reviewId}, 'id');
+    return labelReviewDetail(view, actor, id);
   }
   if (url.pathname === '/stock') {
     return {station: actor.station, sequence: view.sequence, items: stationInventory(view, actor)};

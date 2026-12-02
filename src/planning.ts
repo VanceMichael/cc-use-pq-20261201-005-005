@@ -1,6 +1,6 @@
 import type {Actor, Asset, CaseRecord, EquipmentKind, Slot} from './contracts.js';
 import {assertRole, fail} from './contracts.js';
-import {mismatch} from './station.js';
+import {mismatch} from './fit.js';
 import type {View} from './state.js';
 import {caseAt} from './state.js';
 
@@ -137,40 +137,58 @@ export interface WorkCard {
   readonly nextAction: string;
   readonly deadline: string;
   readonly overdue: boolean;
+  readonly referral?: {
+    readonly reviewId: string;
+    readonly issues: readonly string[];
+    readonly at: string;
+  };
+  readonly deliveryPause?: {
+    readonly reviewId: string;
+    readonly at: string;
+    readonly reason: string;
+  };
 }
 
 function workCard(item: CaseRecord, at: string): WorkCard {
   const status = item.status;
   let deadline = item.targetAt;
   let nextAction: string;
-  switch (status) {
-    case 'open':
-      nextAction = 'assess';
-      break;
-    case 'assessed':
-      nextAction = 'find-equipment-and-appointment';
-      break;
-    case 'reserved':
-      nextAction = 'record-fitting-or-release';
-      deadline = item.hold?.expiresAt ?? deadline;
-      break;
-    case 'fitting':
-      nextAction = 'record-handover';
-      break;
-    case 'on-loan':
-      nextAction = 'receive-equipment';
-      deadline = item.handover?.dueAt ?? deadline;
-      break;
-    case 'returning':
-      nextAction = 'check-return';
-      break;
-    default:
-      nextAction = 'none';
+  if (item.fitReferral?.status === 'open') {
+    nextAction = 'review-fit-referral';
+  } else {
+    switch (status) {
+      case 'open':
+        nextAction = 'assess';
+        break;
+      case 'assessed':
+        nextAction = item.deliveryPause ? 'adjust-paused-delivery' : 'find-equipment-and-appointment';
+        break;
+      case 'reserved':
+        nextAction = 'record-fitting-or-release';
+        deadline = item.hold?.expiresAt ?? deadline;
+        break;
+      case 'fitting':
+        nextAction = 'record-handover';
+        break;
+      case 'on-loan':
+        nextAction = 'receive-equipment';
+        deadline = item.handover?.dueAt ?? deadline;
+        break;
+      case 'returning':
+        nextAction = 'check-return';
+        break;
+      default:
+        nextAction = 'none';
+    }
   }
   return {
     id: item.id, status, priority: item.priority, targetAt: item.targetAt,
     kind: item.requestedKind, openedAt: item.openedAt, version: item.version,
     nextAction, deadline, overdue: nextAction !== 'none' && deadline <= at,
+    referral: item.fitReferral?.status === 'open'
+      ? {reviewId: item.fitReferral.reviewId, issues: item.fitReferral.issues, at: item.fitReferral.at}
+      : undefined,
+    deliveryPause: item.deliveryPause ? {...item.deliveryPause} : undefined,
   };
 }
 
@@ -184,15 +202,27 @@ const byRole: Readonly<Record<Actor['role'], readonly CaseRecord['status'][]>> =
 
 export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
   const statuses = byRole[actor.role];
-  return [...view.cases.values()]
+  const cards = [...view.cases.values()]
     .filter(item => item.station === actor.station && statuses.includes(item.status))
-    .map(item => workCard(item, at))
-    .sort((left, right) =>
-      Number(right.overdue) - Number(left.overdue) ||
-      Number(right.priority === 'urgent') - Number(left.priority === 'urgent') ||
-      left.deadline.localeCompare(right.deadline) ||
-      left.openedAt.localeCompare(right.openedAt) ||
-      natural.compare(left.id, right.id));
+    .map(item => workCard(item, at));
+  const known = new Set(cards.map(card => card.id));
+  // Open fit referrals must reach the assessor (and supervisor) even when the
+  // underlying loan has already been closed or is outside the role's status set.
+  if (actor.role === 'assessor' || actor.role === 'supervisor') {
+    for (const item of view.cases.values()) {
+      if (item.station !== actor.station || known.has(item.id) || item.fitReferral?.status !== 'open') {
+        continue;
+      }
+      cards.push(workCard(item, at));
+      known.add(item.id);
+    }
+  }
+  return cards.sort((left, right) =>
+    Number(right.overdue) - Number(left.overdue) ||
+    Number(right.priority === 'urgent') - Number(left.priority === 'urgent') ||
+    left.deadline.localeCompare(right.deadline) ||
+    left.openedAt.localeCompare(right.openedAt) ||
+    natural.compare(left.id, right.id));
 }
 
 export function caseDetail(view: View, actor: Actor, id: string, at: string) {
@@ -207,6 +237,9 @@ export function caseDetail(view: View, actor: Actor, id: string, at: string) {
     fitting: item.fitting,
     handover: item.handover,
     returnReceipt: item.returnReceipt,
+    clearance: item.clearance,
+    fitReferral: item.fitReferral,
+    deliveryPause: item.deliveryPause,
     closedAt: item.closedAt,
     closeReason: item.closeReason,
   };

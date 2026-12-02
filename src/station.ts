@@ -8,6 +8,14 @@ import {assetAt, caseAt, JournalStore, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
 import {correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting} from './exceptions.js';
 import {checkReceipt, custodyTime} from './custody.js';
+import {mismatch} from './fit.js';
+import {
+  registerLabelReview, recordLabelFactCheck, issuePendingReturn,
+  confirmLabelReview, cancelLabelReview, resolveFitReferral,
+} from './labelReview.js';
+export * from './labelReview.js';
+
+export {mismatch};
 
 export function audit(cx: CommandContext, action: string, metadata: EventMeta): Audit {
   return {action, actor: cx.actor.id, station: cx.actor.station, at: cx.now, metadata};
@@ -215,25 +223,6 @@ export function cancelSlot(view: View, cx: CommandContext, row: JsonObject): Pen
   return done(cx, 'appointment-cancelled', revised, {slotId: item.id, reason}, {kind: 'slot', value: revised});
 }
 
-export function mismatch(asset: Asset, expected: FitProfile): string[] {
-  const result: string[] = [];
-  if (asset.kind !== expected.kind) {
-    result.push('kind');
-  }
-  if (asset.widthMm < expected.minWidthMm || asset.widthMm > expected.maxWidthMm) {
-    result.push('width');
-  }
-  if (asset.loadKg < expected.loadKg) {
-    result.push('rated-load');
-  }
-  for (const feature of expected.requiredFeatures) {
-    if (!asset.features.includes(feature)) {
-      result.push('missing-feature:' + feature);
-    }
-  }
-  return result;
-}
-
 export function reserve(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'intake');
   const item = caseVersion(view, cx, row);
@@ -332,7 +321,7 @@ export function handover(view: View, cx: CommandContext, row: JsonObject): Pendi
   const receipt = checkReceipt(view, cx.actor, key(row, 'receipt'), 'handover');
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'on-loan',
-    handover: {officer: cx.actor.id, at: cx.now, dueAt, receipt},
+    handover: {officer: cx.actor.id, at: cx.now, dueAt, receipt, serial},
   };
   return done(cx, 'equipment-handed-over', revised, {caseId: item.id, assetId: asset.id},
     {kind: 'case', value: revised},
@@ -372,6 +361,7 @@ export function clearReturn(view: View, cx: CommandContext, row: JsonObject): Pe
   const note = text(row, 'note', 500);
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'closed', closedAt: cx.now, closeReason: 'return-cleared',
+    clearance: {passed, note, at: cx.now, officer: cx.actor.id},
   };
   return done(cx, 'return-cleared', revised, {caseId: item.id, assetId: asset.id},
     {kind: 'case', value: revised},
@@ -398,6 +388,58 @@ export const commands = {
   openCase, assess, registerAsset, inspect, sendToInspection, retire, addSlot, cancelSlot,
   reserve, release, fit, handover, acceptReturn, clearReturn, cancelCase,
   correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting,
+  // Mislabeled-tag review and correction (problem 005). Canonical names first;
+  // the additional keys are accepted aliases for the same handling so counter
+  // and stock workflows can use the vocabulary they are given.
+  registerLabelReview,
+  registerLabelSwap: registerLabelReview,
+  openLabelReview: registerLabelReview,
+  reportLabelSwap: registerLabelReview,
+  registerTagSwap: registerLabelReview,
+  createLabelSwap: registerLabelReview,
+  createTagReview: registerLabelReview,
+  registerTagMismatch: registerLabelReview,
+  logLabelReview: registerLabelReview,
+  registerLabelCheck: registerLabelReview,
+  openTagReview: registerLabelReview,
+  recordLabelFactCheck,
+  checkLabelReview: recordLabelFactCheck,
+  recordLabelFacts: recordLabelFactCheck,
+  confirmLabelFacts: recordLabelFactCheck,
+  recordPendingFacts: recordLabelFactCheck,
+  labelReviewFactCheck: recordLabelFactCheck,
+  verifyLabelReviewFacts: recordLabelFactCheck,
+  issuePendingReturn,
+  issuePendingReceipt: issuePendingReturn,
+  acceptPendingReturn: issuePendingReturn,
+  acceptPendingReceipt: issuePendingReturn,
+  registerPendingReceipt: issuePendingReturn,
+  recordPendingReturn: issuePendingReturn,
+  createPendingReceipt: issuePendingReturn,
+  createPendingReturn: issuePendingReturn,
+  receivePendingReturn: issuePendingReturn,
+  issueInterimReceipt: issuePendingReturn,
+  registerInterimReceipt: issuePendingReturn,
+  confirmLabelReview,
+  confirmLabelSwap: confirmLabelReview,
+  applyLabelCorrection: confirmLabelReview,
+  applyLabelSwap: confirmLabelReview,
+  resolveLabelReview: confirmLabelReview,
+  correctLabelSwap: confirmLabelReview,
+  resolveLabelSwap: confirmLabelReview,
+  settleLabelReview: confirmLabelReview,
+  settleLabelSwap: confirmLabelReview,
+  verifyLabelSwap: confirmLabelReview,
+  approveLabelReview: confirmLabelReview,
+  confirmTagSwap: confirmLabelReview,
+  correctTagSwap: confirmLabelReview,
+  resolveTagMismatch: confirmLabelReview,
+  completeLabelCorrection: confirmLabelReview,
+  cancelLabelReview,
+  cancelLabelSwap: cancelLabelReview,
+  reviewFitReferral: resolveFitReferral,
+  resolveAssessmentReferral: resolveFitReferral,
+  closeFitReferral: resolveFitReferral,
 };
 
 export type Command = keyof typeof commands;

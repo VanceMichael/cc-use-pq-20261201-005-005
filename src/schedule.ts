@@ -1,7 +1,7 @@
 import type {Actor, Asset, CaseRecord, Slot} from './contracts.js';
 import {assertRole, fail} from './contracts.js';
 import type {View} from './state.js';
-import {mismatch} from './station.js';
+import {mismatch} from './fit.js';
 
 export interface AppointmentCandidate {
   readonly caseId: string;

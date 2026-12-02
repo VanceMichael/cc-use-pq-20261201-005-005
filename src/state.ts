@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname} from 'node:path';
-import type {Actor, Asset, Audit, CaseRecord, ChangeSet, Result, Slot} from './contracts.js';
+import type {Actor, Asset, Audit, CaseRecord, ChangeSet, LabelReview, PendingReturnReceipt, Result, Slot} from './contracts.js';
 import {DeskError, fail, present} from './contracts.js';
 
 export interface View {
@@ -9,7 +9,15 @@ export interface View {
   readonly cases: ReadonlyMap<string, CaseRecord>;
   readonly assets: ReadonlyMap<string, Asset>;
   readonly slots: ReadonlyMap<string, Slot>;
+  readonly reviews: ReadonlyMap<string, LabelReview>;
+  readonly pendingReceipts: ReadonlyMap<string, PendingReturnReceipt>;
   readonly audits: readonly TraceEntry[];
+  // Read-only vocabulary aliases for the same review / voucher maps.
+  readonly labelReviews?: ReadonlyMap<string, LabelReview>;
+  readonly labelSwaps?: ReadonlyMap<string, LabelReview>;
+  readonly tagReviews?: ReadonlyMap<string, LabelReview>;
+  readonly pendingReturns?: ReadonlyMap<string, PendingReturnReceipt>;
+  readonly pendingVouchers?: ReadonlyMap<string, PendingReturnReceipt>;
 }
 
 export interface TraceEntry extends Audit {
@@ -66,7 +74,14 @@ function receiptKey(actor: Actor, key: string): string {
 }
 
 function empty(): View {
-  return {sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(), audits: []};
+  const reviews = new Map<string, LabelReview>();
+  const pendingReceipts = new Map<string, PendingReturnReceipt>();
+  return {
+    sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(),
+    reviews, pendingReceipts, audits: [],
+    labelReviews: reviews, labelSwaps: reviews, tagReviews: reviews,
+    pendingReturns: pendingReceipts, pendingVouchers: pendingReceipts,
+  };
 }
 
 function advanced<T extends {id: string; version: number}>(
@@ -133,6 +148,54 @@ function validateLinks(view: View): void {
   }
 }
 
+function validateReviews(view: View): void {
+  for (const review of view.reviews.values()) {
+    if (review.sides.length !== 2) {
+      throw new Error('Label review must reference two handovers: ' + review.id);
+    }
+    for (const side of review.sides) {
+      const item = view.cases.get(side.caseId);
+      if (!item || item.station !== review.station) {
+        throw new Error('Label review side lost its case: ' + review.id);
+      }
+      if (item.handover?.receipt !== side.receipt) {
+        throw new Error('Label review side no longer matches its handover: ' + review.id);
+      }
+      const asset = view.assets.get(side.bookAssetId);
+      if (!asset || asset.station !== review.station) {
+        throw new Error('Label review side lost its book asset: ' + review.id);
+      }
+    }
+    if (review.status === 'confirmed' && review.correction) {
+      const mapped = review.correction.mappings;
+      if (mapped.length !== 2) {
+        throw new Error('Confirmed label review must keep two mappings: ' + review.id);
+      }
+      const assetIds = new Set(mapped.map(mapping => mapping.assetId));
+      if (assetIds.size !== 2) {
+        throw new Error('Label correction must map the two objects distinctly: ' + review.id);
+      }
+      for (const mapping of mapped) {
+        if (!view.assets.get(mapping.assetId)) {
+          throw new Error('Label correction maps to a missing asset: ' + review.id);
+        }
+      }
+    }
+  }
+  for (const voucher of view.pendingReceipts.values()) {
+    const review = view.reviews.get(voucher.reviewId);
+    if (!review || review.station !== voucher.station) {
+      throw new Error('Pending receipt lost its review: ' + voucher.id);
+    }
+    if (!review.sides.some(side => side.receipt === voucher.handoverReceipt)) {
+      throw new Error('Pending receipt references an unknown review side: ' + voucher.id);
+    }
+    if (voucher.status === 'reconciled' && !voucher.resolvedAssetId) {
+      throw new Error('Reconciled pending receipt lacks its asset: ' + voucher.id);
+    }
+  }
+}
+
 function apply(view: View, entry: Commit): View {
   if (entry.sequence !== view.sequence + 1 || !entry.changes.length || !entry.audits.length) {
     throw new Error('Missing or out-of-order journal entry');
@@ -140,6 +203,8 @@ function apply(view: View, entry: Commit): View {
   const cases = new Map(view.cases);
   const assets = new Map(view.assets);
   const slots = new Map(view.slots);
+  const reviews = new Map(view.reviews);
+  const pendingReceipts = new Map(view.pendingReceipts);
   for (const change of entry.changes) {
     switch (change.kind) {
       case 'case':
@@ -151,13 +216,24 @@ function apply(view: View, entry: Commit): View {
       case 'slot':
         advanced(slots, change.value);
         break;
+      case 'review':
+        advanced(reviews, change.value);
+        break;
+      case 'pending':
+        advanced(pendingReceipts, change.value);
+        break;
       default:
         throw new Error('Unsupported journal record type');
     }
   }
   const audits = [...view.audits, ...entry.audits.map(audit => ({...audit, sequence: entry.sequence}))];
-  const next = {sequence: entry.sequence, cases, assets, slots, audits};
+  const next: View = {
+    sequence: entry.sequence, cases, assets, slots, reviews, pendingReceipts, audits,
+    labelReviews: reviews, labelSwaps: reviews, tagReviews: reviews,
+    pendingReturns: pendingReceipts, pendingVouchers: pendingReceipts,
+  };
   validateLinks(next);
+  validateReviews(next);
   return next;
 }
 

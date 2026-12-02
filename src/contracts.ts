@@ -67,6 +67,8 @@ export interface Handover {
   readonly at: string;
   readonly dueAt: string;
   readonly receipt: string;
+  /** The serial number read from the label at handover and printed on the loan slip. */
+  readonly serial?: string;
 }
 
 export interface ReturnReceipt {
@@ -76,11 +78,122 @@ export interface ReturnReceipt {
   readonly condition: 'clear' | 'damaged' | 'unknown';
 }
 
+export interface ReturnClearance {
+  readonly passed: boolean;
+  readonly note: string;
+  readonly at: string;
+  readonly officer: string;
+}
+
+export interface FitReferral {
+  readonly reviewId: string;
+  readonly at: string;
+  readonly by: string;
+  readonly issues: readonly string[];
+  readonly status: 'open' | 'resolved';
+  readonly resolvedAt?: string;
+  readonly resolvedBy?: string;
+  readonly conclusion?: string;
+}
+
+export interface DeliveryPause {
+  readonly reviewId: string;
+  readonly at: string;
+  readonly by: string;
+  readonly reason: string;
+}
+
 export interface Withdrawal {
   readonly code: string;
   readonly note: string;
   readonly issuedAt: string;
   readonly requestedBy: string;
+}
+
+/**
+ * One side of a mislabeled-tag review: a single handover (loan slip) that is
+ * suspected to carry the wrong serial label. `readSerial` is the number the
+ * counter read on the physical tag at the time; `marks` are identifiers that
+ * stay with the physical object independently of the sticker label.
+ */
+export interface LabelReviewSide {
+  readonly receipt: string;
+  readonly caseId: string;
+  readonly bookAssetId: string;
+  readonly bookSerial: string;
+  readonly readSerial: string;
+  readonly marks: readonly string[];
+}
+
+export interface LabelFactCheck {
+  readonly at: string;
+  readonly by: string;
+  /** Facts the supervisor still could not verify at this checkpoint. */
+  readonly pendingFacts: readonly string[];
+  readonly note: string;
+}
+
+export interface LabelMapping {
+  readonly receipt: string;
+  readonly caseId: string;
+  /** The ledger asset record that the verified physical object actually is. */
+  readonly assetId: string;
+  readonly evidence: readonly string[];
+}
+
+export interface LabelCorrection {
+  readonly at: string;
+  readonly by: string;
+  readonly note: string;
+  readonly mappings: readonly LabelMapping[];
+  readonly crossed: boolean;
+  readonly reconciledVouchers: readonly string[];
+  readonly transferredClearances: readonly string[];
+  readonly transferredWithdrawals: readonly string[];
+  readonly referralCaseIds: readonly string[];
+  readonly pausedCaseIds: readonly string[];
+}
+
+export type LabelReviewStatus = 'open' | 'confirmed' | 'cancelled';
+
+export interface LabelReview {
+  readonly id: string;
+  readonly station: string;
+  readonly version: number;
+  readonly status: LabelReviewStatus;
+  readonly createdAt: string;
+  readonly createdBy: string;
+  readonly note?: string;
+  readonly sides: readonly [LabelReviewSide, LabelReviewSide];
+  readonly factCheck?: LabelFactCheck;
+  readonly correction?: LabelCorrection;
+  readonly cancelledAt?: string;
+  readonly cancelledBy?: string;
+  readonly cancelReason?: string;
+}
+
+export type PendingReceiptStatus = 'issued' | 'reconciled' | 'voided';
+
+/**
+ * A temporary "received for verification" voucher. It proves that one physical
+ * item reached the counter; it never settles the loan printed on the slip.
+ */
+export interface PendingReturnReceipt {
+  readonly id: string;
+  readonly station: string;
+  readonly version: number;
+  readonly reviewId: string;
+  readonly handoverReceipt: string;
+  readonly caseId: string;
+  readonly issuedAt: string;
+  readonly officer: string;
+  readonly serial?: string;
+  readonly marks: readonly string[];
+  readonly condition: 'clear' | 'damaged' | 'unknown';
+  readonly note: string;
+  readonly status: PendingReceiptStatus;
+  readonly reconciledAt?: string;
+  readonly resolvedAssetId?: string;
 }
 
 export interface CaseRecord {
@@ -98,6 +211,9 @@ export interface CaseRecord {
   readonly fitting?: Fitting;
   readonly handover?: Handover;
   readonly returnReceipt?: ReturnReceipt;
+  readonly clearance?: ReturnClearance;
+  readonly fitReferral?: FitReferral;
+  readonly deliveryPause?: DeliveryPause;
   readonly closedAt?: string;
   readonly closeReason?: string;
 }
@@ -135,6 +251,9 @@ export interface EventMeta {
   readonly caseId?: string;
   readonly assetId?: string;
   readonly slotId?: string;
+  readonly reviewId?: string;
+  readonly voucherId?: string;
+  readonly receipt?: string;
   readonly reason?: string;
 }
 
@@ -149,7 +268,9 @@ export interface Audit {
 export type Change =
   | {readonly kind: 'case'; readonly value: CaseRecord}
   | {readonly kind: 'asset'; readonly value: Asset}
-  | {readonly kind: 'slot'; readonly value: Slot};
+  | {readonly kind: 'slot'; readonly value: Slot}
+  | {readonly kind: 'review'; readonly value: LabelReview}
+  | {readonly kind: 'pending'; readonly value: PendingReturnReceipt};
 
 export interface ChangeSet {
   readonly changes: readonly Change[];
@@ -243,6 +364,49 @@ export function keys(row: JsonObject, field: string, maximum = 20): string[] {
   const result = value.map(item => key({item}, 'item'));
   if (new Set(result).size !== result.length) {
     return fail('invalid_field', 'Repeated identifier in ' + field, 400);
+  }
+  return result;
+}
+
+/**
+ * Distinguishing physical marks (engraved frame numbers, QR codes, wear notes)
+ * are free-text evidence rather than internal identifiers, so they allow
+ * punctuation and spaces but stay bounded and unique.
+ */
+export function marks(row: JsonObject, field: string, maximum = 10): string[] {
+  const value = row[field];
+  if (!Array.isArray(value) || value.length < 1 || value.length > maximum) {
+    return fail('invalid_field', 'Provide at least one distinguishing mark in ' + field, 400);
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      return fail('invalid_field', 'Invalid mark in ' + field, 400);
+    }
+    const mark = item.trim();
+    if (!mark || mark !== item || mark.length > 80 || /\p{Cc}/u.test(mark)) {
+      return fail('invalid_field', 'Invalid mark in ' + field, 400);
+    }
+    if (result.includes(mark)) {
+      return fail('invalid_field', 'Repeated mark in ' + field, 400);
+    }
+    result.push(mark);
+  }
+  return result;
+}
+
+export function stringList(row: JsonObject, field: string, maximum = 20): string[] {
+  const value = row[field];
+  if (!Array.isArray(value) || value.length > maximum) {
+    return fail('invalid_field', 'Invalid fact list in ' + field, 400);
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    const entry = text({item}, 'item', 200);
+    if (result.includes(entry)) {
+      continue;
+    }
+    result.push(entry);
   }
   return result;
 }
